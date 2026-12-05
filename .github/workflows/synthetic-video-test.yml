@@ -1,0 +1,219 @@
+name: Synthetic cloud editing test
+on:
+  push:
+    branches:
+      - codex/synthetic-video-test
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Create synthetic source in the cloud
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          mkdir -p input
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i 'testsrc2=size=960x540:rate=24:duration=8' \
+            -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=8' \
+            -map 0:v:0 -map 1:a:0 -c:v libx264 -preset veryfast -crf 22 \
+            -pix_fmt yuv420p -c:a aac -b:a 128k -shortest -movflags +faststart input/source.mp4
+          (cd input && sha256sum source.mp4 > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Store synthetic source for transfer test
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-source
+          path: input/
+          retention-days: 7
+          if-no-files-found: error
+  render:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Retrieve synthetic source
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: synthetic-source
+          path: input
+      - name: Edit, stabilise, grade and export
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd input && sha256sum -c SHA256SUMS)
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
+          ffmpeg -hide_banner -filters > /tmp/ffmpeg-filters.txt
+          grep -q vidstabdetect /tmp/ffmpeg-filters.txt
+          grep -q vidstabtransform /tmp/ffmpeg-filters.txt
+          mkdir -p result/premiere/{sources,processed,audio,lut,transforms}
+          cp input/source.mp4 result/premiere/sources/source_full.mp4
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("result/premiere/lut/grade.cube")
+          with p.open("w", encoding="utf-8") as f:
+              f.write('TITLE "Synthetic test grade"\nLUT_3D_SIZE 17\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n')
+              for b in range(17):
+                  for g in range(17):
+                      for r in range(17):
+                          rgb = [r / 16, g / 16, b / 16]
+                          y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+                          out = [max(0.0, min(1.0, (y + (v-y)*1.08 - 0.5)*1.06 + 0.51)) for v in rgb]
+                          f.write(" ".join(f"{v:.6f}" for v in out) + "\n")
+          PY
+          for n in 01 02; do
+            if [ "$n" = 01 ]; then start=0.5; else start=4.0; fi
+            ffmpeg -hide_banner -loglevel error -y -ss "$start" -i input/source.mp4 -t 2.5 \
+              -map 0:v:0 -an -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p \
+              "result/premiere/sources/segment_$n.mp4"
+            ffmpeg -hide_banner -loglevel error -y -i "result/premiere/sources/segment_$n.mp4" \
+              -vf "vidstabdetect=result=result/premiere/transforms/segment_$n.trf:shakiness=5:accuracy=10" \
+              -an -f null -
+            ffmpeg -hide_banner -loglevel error -y -i "result/premiere/sources/segment_$n.mp4" \
+              -vf "vidstabtransform=input=result/premiere/transforms/segment_$n.trf:smoothing=10:zoom=1:optzoom=1,lut3d=file=result/premiere/lut/grade.cube,format=yuv420p" \
+              -an -c:v libx264 -preset veryfast -crf 20 "result/premiere/processed/video_$n.mp4"
+            ffmpeg -hide_banner -loglevel error -y -ss "$start" -i input/source.mp4 -t 2.5 \
+              -map 0:a:0 -vn -af 'highpass=f=80,lowpass=f=12000,acompressor=threshold=0.1:ratio=2:attack=20:release=250,volume=0.8' \
+              -ar 48000 -ac 2 -c:a pcm_s16le "result/premiere/audio/audio_$n.wav"
+          done
+          ffmpeg -hide_banner -loglevel error -y \
+            -i result/premiere/processed/video_01.mp4 -i result/premiere/processed/video_02.mp4 \
+            -i result/premiere/audio/audio_01.wav -i result/premiere/audio/audio_02.wav \
+            -filter_complex '[0:v][1:v]concat=n=2:v=1:a=0[v];[2:a][3:a]concat=n=2:v=0:a=1[a]' \
+            -map '[v]' -map '[a]' -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p \
+            -c:a aac -b:a 192k -movflags +faststart result/final.mp4
+          python3 - <<'PY'
+          import hashlib, json, subprocess, xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path("result/premiere")
+          def sub(parent, tag, text=None, **attrs):
+              child = ET.SubElement(parent, tag, attrs)
+              if text is not None: child.text = str(text)
+              return child
+          def rate(parent):
+              r = sub(parent, "rate")
+              sub(r, "timebase", 24); sub(r, "ntsc", "FALSE")
+          def chars(parent):
+              sc = sub(parent, "samplecharacteristics")
+              rate(sc); sub(sc, "width", 960); sub(sc, "height", 540)
+              sub(sc, "anamorphic", "FALSE"); sub(sc, "pixelaspectratio", "square")
+              sub(sc, "fielddominance", "none")
+          x = ET.Element("xmeml", version="5")
+          seq = sub(x, "sequence", id="sequence-1")
+          sub(seq, "name", "Synthetic Cloud Test"); sub(seq, "duration", 120); rate(seq)
+          media = sub(seq, "media")
+          video = sub(media, "video"); fmt = sub(video, "format"); chars(fmt)
+          vtrack = sub(video, "track")
+          for i in range(2):
+              num = f"{i+1:02d}"
+              ci = sub(vtrack, "clipitem", id=f"video-clip-{num}")
+              sub(ci, "name", f"video_{num}.mp4"); sub(ci, "enabled", "TRUE")
+              sub(ci, "duration", 60); rate(ci)
+              sub(ci, "start", 60*i); sub(ci, "end", 60*(i+1)); sub(ci, "in", 0); sub(ci, "out", 60)
+              f = sub(ci, "file", id=f"video-file-{num}")
+              sub(f, "name", f"video_{num}.mp4"); sub(f, "pathurl", f"file://localhost/processed/video_{num}.mp4")
+              rate(f); sub(f, "duration", 60); fm = sub(f, "media"); fv = sub(fm, "video"); chars(fv)
+          sub(vtrack, "enabled", "TRUE"); sub(vtrack, "locked", "FALSE")
+          audio = sub(media, "audio")
+          sub(audio, "numOutputChannels", 2)
+          afmt = sub(audio, "format"); asc = sub(afmt, "samplecharacteristics")
+          sub(asc, "depth", 16); sub(asc, "samplerate", 48000)
+          for i in range(2):
+              num = f"{i+1:02d}"
+              track = sub(audio, "track")
+              ci = sub(track, "clipitem", id=f"audio-clip-{num}")
+              sub(ci, "name", f"audio_{num}.wav"); sub(ci, "enabled", "TRUE")
+              sub(ci, "duration", 60); rate(ci)
+              sub(ci, "start", 60*i); sub(ci, "end", 60*(i+1)); sub(ci, "in", 0); sub(ci, "out", 60)
+              f = sub(ci, "file", id=f"audio-file-{num}")
+              sub(f, "name", f"audio_{num}.wav"); sub(f, "pathurl", f"file://localhost/audio/audio_{num}.wav")
+              rate(f); sub(f, "duration", 60); fm = sub(f, "media"); fa = sub(fm, "audio")
+              sc = sub(fa, "samplecharacteristics"); sub(sc, "depth", 16); sub(sc, "samplerate", 48000)
+              sub(fa, "channelcount", 2)
+              st = sub(ci, "sourcetrack"); sub(st, "mediatype", "audio"); sub(st, "trackindex", 1)
+              sub(track, "enabled", "TRUE"); sub(track, "locked", "FALSE")
+          xml = ET.tostring(x, encoding="unicode")
+          (root/"Timeline.xml").write_text('<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n'+xml+"\n", encoding="utf-8")
+          ET.parse(root/"Timeline.xml")
+          params = {
+              "source": "sources/source_full.mp4 (synthetic test pattern and tone)",
+              "resolution": "960x540", "fps": 24,
+              "cuts": [{"source_start_seconds":0.5,"duration_seconds":2.5},{"source_start_seconds":4.0,"duration_seconds":2.5}],
+              "stabilization": "FFmpeg vidstabdetect shakiness=5 accuracy=10, vidstabtransform smoothing=10 zoom=1 optzoom=1",
+              "color": "lut/grade.cube applied with FFmpeg lut3d",
+              "audio": "highpass 80 Hz, lowpass 12000 Hz, compressor threshold 0.1 ratio 2, volume 0.8, 48000 Hz stereo WAV",
+              "premiere_note": "FCP7 XML references separate processed clips and audio; relink after extracting. XML import in Premiere has not been tested."
+          }
+          (root/"processing.json").write_text(json.dumps(params, indent=2)+"\n", encoding="utf-8")
+          (root/"README.txt").write_text(
+              "SYNTHETIC TEST ONLY. All media is computer-generated.\n"
+              "Extract the complete folder and import Timeline.xml into Premiere Pro.\n"
+              "Relink missing media to the processed/ and audio/ folders when prompted.\n"
+              "Two independent video clips and two separate audio tracks are retained.\n"
+              "sources/ contains the full source and source segments; transforms/ contains stabilization data.\n"
+              "The applied grading LUT is lut/grade.cube. See processing.json for edit points and settings.\n"
+              "Premiere import has not been verified. For cloud reprocessing after edits, export FCP7 XML\n"
+              "and provide that XML together with this package; an XML ingest step is still required.\n",
+              encoding="utf-8")
+          for name in ["processed/video_01.mp4", "processed/video_02.mp4"]:
+              p = root/name
+              data = json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-show_entries","stream=nb_frames,width,height","-of","json",str(p)]))
+              s = data["streams"][0]
+              assert int(s["nb_frames"]) == 60 and s["width"] == 960 and s["height"] == 540, s
+          files = sorted(p for p in root.rglob("*") if p.is_file())
+          with (root/"SHA256SUMS").open("w", encoding="utf-8") as out:
+              for p in files:
+                  out.write(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+p.relative_to(root).as_posix()+"\n")
+          PY
+          ffmpeg -hide_banner -loglevel error -i result/final.mp4 -map 0:v:0 -map 0:a:0 -f null -
+          ffprobe -v error -show_entries stream=codec_name,codec_type,width,height -show_entries format=duration -of json result/final.mp4 > result/technical-check.json
+          python3 - <<'PY'
+          import json, zipfile
+          from pathlib import Path
+          probe = json.loads(Path("result/technical-check.json").read_text())
+          assert {s["codec_type"] for s in probe["streams"]} >= {"video","audio"}
+          assert 4.9 <= float(probe["format"]["duration"]) <= 5.2
+          root = Path("result/premiere")
+          with zipfile.ZipFile("result/premiere-package.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+              for p in sorted(root.rglob("*")):
+                  if p.is_file(): z.write(p, p.relative_to(root.parent))
+          with zipfile.ZipFile("result/premiere-package.zip") as z:
+              assert z.testzip() is None
+          PY
+          (cd result && sha256sum final.mp4 premiere-package.zip > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Save deliverables
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-video-and-premiere
+          path: |
+            result/final.mp4
+            result/premiere-package.zip
+            result/SHA256SUMS
+            result/technical-check.json
+          retention-days: 7
+          if-no-files-found: error
+  verify_delivery:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download finished files independently
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: synthetic-video-and-premiere
+          path: verified
+      - name: Check checksums after download
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd verified
+          sha256sum -c SHA256SUMS
+          unzip -t premiere-package.zip >/dev/null
